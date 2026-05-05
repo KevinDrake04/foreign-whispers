@@ -1,6 +1,6 @@
 """Pydantic schemas for the diarize API contract."""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class DiarizeSpeakerSegment(BaseModel):
@@ -14,3 +14,8 @@ class DiarizeResponse(BaseModel):
     speakers: list[str]
     segments: list[DiarizeSpeakerSegment]
     skipped: bool = False
+    diarization_path: str = ""
+    transcription_path: str = ""
+    num_segments: int = 0
+    num_speakers: int = 0
+    speaker_wavs: dict[str, str] = Field(default_factory=dict)

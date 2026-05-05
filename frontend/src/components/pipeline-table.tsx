@@ -12,12 +12,13 @@ import {
 import {
   DownloadIcon,
   MicIcon,
+  UsersIcon,
   LanguagesIcon,
   Volume2Icon,
   ScissorsIcon,
 } from "lucide-react";
 import { useElapsed } from "@/hooks/use-elapsed";
-import type { PipelineStage, PipelineState, StageState, StudioSettings } from "@/lib/types";
+import type { DiarizeResponse, PipelineStage, PipelineState, StageState, StudioSettings } from "@/lib/types";
 import { computeConfigEntries } from "@/lib/config-id";
 
 const STAGES: {
@@ -28,6 +29,7 @@ const STAGES: {
 }[] = [
   { key: "download", label: "Download", icon: DownloadIcon, description: "Fetch video + captions from YouTube" },
   { key: "transcribe", label: "Transcribe", icon: MicIcon, description: "Speech-to-text via Whisper" },
+  { key: "diarize", label: "Diarize", icon: UsersIcon, description: "Speaker diarization via pyannote" },
   { key: "translate", label: "Translate", icon: LanguagesIcon, description: "English to Spanish translation" },
   { key: "tts", label: "TTS", icon: Volume2Icon, description: "Text-to-speech synthesis" },
   { key: "stitch", label: "Stitch", icon: ScissorsIcon, description: "Combine audio + video + subtitles" },
@@ -106,6 +108,15 @@ export function PipelineTable({ pipelineState, settings }: PipelineTableProps) {
         return pipelineState.videoId ?? "--";
       case "transcribe":
         return "faster-whisper-medium";
+      case "diarize": {
+        if (settings.diarization.length === 0) return "(skipped)";
+        const base = settings.diarization.join(", ");
+        const res = pipelineState.stages.diarize.result as DiarizeResponse | undefined;
+        if (pipelineState.stages.diarize.status === "complete" && res?.skipped) {
+          return `${base} · pyannote cached`;
+        }
+        return base;
+      }
       case "translate":
         return "argostranslate";
       case "tts": {

@@ -49,7 +49,24 @@ export interface StitchResponse {
   video_path: string;
 }
 
-export type PipelineStage = "download" | "transcribe" | "translate" | "tts" | "stitch";
+export interface DiarizeSpeakerSegment {
+  start_s: number;
+  end_s: number;
+  speaker: string;
+}
+
+export interface DiarizeResponse {
+  video_id: string;
+  speakers: string[];
+  segments: DiarizeSpeakerSegment[];
+  skipped: boolean;
+  diarization_path?: string;
+  transcription_path?: string;
+  num_segments?: number;
+  num_speakers?: number;
+}
+
+export type PipelineStage = "download" | "transcribe" | "diarize" | "translate" | "tts" | "stitch";
 export type StageStatus = "pending" | "active" | "complete" | "skipped" | "error";
 
 export interface StageState {

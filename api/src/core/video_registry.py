@@ -56,3 +56,11 @@ def resolve_title(video_id: str) -> str | None:
     """Return the title stem for a video ID, or None if not registered."""
     entry = get_video(video_id)
     return entry.title if entry else None
+
+
+def resolve_video_id_for_title(title: str) -> str | None:
+    """Return the registry video id whose ``title`` matches *title*, or None."""
+    for vid, entry in _load_registry().items():
+        if entry.title == title:
+            return vid
+    return None

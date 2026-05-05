@@ -205,3 +205,6 @@ whisper_models/
 
 # Beads archive (migrated to Jira 2026-04-13)
 .beads-archive.zip
+pipeline_data/api/
+pipeline_data/speakers/es/libritts_*.wav
+docker-compose.windows.yml

@@ -3,6 +3,7 @@
 import asyncio
 import functools
 import json
+import logging
 import pathlib
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -14,34 +15,44 @@ from api.src.services.stitch_service import StitchService
 
 router = APIRouter(prefix="/api")
 
+_log = logging.getLogger(__name__)
+
 _stitch_service = StitchService(ui_dir=settings.data_dir)
+
+
+def _clean_caption_text(raw: str) -> str:
+    """Collapse whitespace for VTT cue payload."""
+    return " ".join(str(raw).split()).strip()
 
 
 def _segments_to_vtt(segments: list[dict]) -> str:
     """Convert transcript segments to rolling two-line WebVTT format.
 
-    Mimics Google-style captions: each cue shows the current line on top
-    and the previous line on the bottom, creating a smooth reading bridge.
+    Each cue uses the current segment's ``start``/``end``. Line 1 is that segment's
+    text; line 2 is the *next* segment's text when present (rolling preview).
     """
-    # Filter to non-empty segments first
-    segs = [s for s in segments if s.get("text", "").strip()]
+    segs: list[dict] = []
+    for s in segments:
+        t = _clean_caption_text(s.get("text", ""))
+        if not t:
+            continue
+        segs.append({**s, "text": t})
     if not segs:
         return "WEBVTT\n"
 
     lines = ["WEBVTT", ""]
-    prev_text: str | None = None
-    for i, seg in enumerate(segs, 1):
+    for idx, seg in enumerate(segs):
         start = _format_vtt_time(seg["start"])
         end = _format_vtt_time(seg["end"])
-        text = seg.get("text", "").strip()
-        lines.append(str(i))
+        text = seg["text"]
+        next_text = segs[idx + 1]["text"] if idx + 1 < len(segs) else ""
+        lines.append(str(idx + 1))
         lines.append(f"{start} --> {end}")
-        if prev_text:
-            lines.append(f"{text}\n{prev_text}")
+        if next_text:
+            lines.append(f"{text}\n{next_text}")
         else:
             lines.append(text)
         lines.append("")
-        prev_text = text
     return "\n".join(lines)
 
 
@@ -104,6 +115,41 @@ def _compute_speech_offset(title: str) -> float:
     whisper_start = segments[0]["start"] if segments else 0.0
 
     return yt_start - whisper_start
+
+
+def _try_write_dubbed_vtt(title: str) -> tuple[str | None, str | None]:
+    """Write ``dubbed_captions/{title}.vtt`` from translated segments.
+
+    Returns ``(absolute_path_str, None)`` on success, or ``(None, warning_code)``
+    when skipped or on non-fatal errors. Never raises for missing translation.
+    """
+    json_path = settings.translations_dir / f"{title}.json"
+    if not json_path.is_file():
+        _log.warning(
+            "Stitch: no translation JSON for %r — skipping dubbed VTT", title
+        )
+        return None, "captions_skipped_no_translation"
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        segments = data.get("segments", [])
+        offset = _compute_speech_offset(title)
+        if offset > 0:
+            segments = [
+                {**seg, "start": seg["start"] + offset, "end": seg["end"] + offset}
+                for seg in segments
+            ]
+        vtt = _segments_to_vtt(segments)
+        out_dir = settings.dubbed_captions_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        vtt_path = out_dir / f"{title}.vtt"
+        vtt_path.write_text(vtt, encoding="utf-8")
+        return str(vtt_path), None
+    except OSError as exc:
+        _log.warning("Stitch: could not write dubbed VTT: %s", exc)
+        return None, "captions_write_failed"
+    except json.JSONDecodeError as exc:
+        _log.warning("Stitch: invalid translation JSON for dubbed VTT: %s", exc)
+        return None, "captions_skipped_invalid_translation"
 
 
 @router.get("/captions/{video_id}")
@@ -225,7 +271,17 @@ async def stitch_endpoint(
     output_path = output_dir / f"{title}.mp4"
 
     if output_path.exists():
-        return {"video_id": video_id, "video_path": str(output_path), "config": config}
+        out: dict = {
+            "video_id": video_id,
+            "video_path": str(output_path),
+            "config": config,
+        }
+        cap_path, cap_warn = _try_write_dubbed_vtt(title)
+        if cap_path:
+            out["caption_path"] = cap_path
+        if cap_warn:
+            out["caption_warning"] = cap_warn
+        return out
 
     video_path = str(videos_dir / f"{title}.mp4")
 
@@ -242,7 +298,17 @@ async def stitch_endpoint(
         ),
     )
 
-    return {"video_id": video_id, "video_path": str(output_path), "config": config}
+    out = {
+        "video_id": video_id,
+        "video_path": str(output_path),
+        "config": config,
+    }
+    cap_path, cap_warn = _try_write_dubbed_vtt(title)
+    if cap_path:
+        out["caption_path"] = cap_path
+    if cap_warn:
+        out["caption_warning"] = cap_warn
+    return out
 
 
 def _serve_video(file_path: pathlib.Path, request: Request):
@@ -298,8 +364,13 @@ async def get_video(
     if title is None:
         raise HTTPException(status_code=404, detail=f"Video {video_id} not found")
 
-    video_path = settings.dubbed_videos_dir / config / f"{title}.mp4"
-    if not video_path.exists():
+    config_path = settings.dubbed_videos_dir / config / f"{title}.mp4"
+    legacy_path = settings.dubbed_videos_dir / f"{title}.mp4"
+    if config_path.is_file():
+        video_path = config_path
+    elif legacy_path.is_file():
+        video_path = legacy_path
+    else:
         raise HTTPException(status_code=404, detail="Dubbed video not yet generated")
 
     return _serve_video(video_path, request)

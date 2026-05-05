@@ -5,8 +5,9 @@ description = "Foreign Whispers: YouTube video dubbing pipeline (download, trans
 license = { text = "LicenseRef-AGPL-3.0-only-with-Commons-Clause" }
 requires-python = ">=3.11,<3.12"
 dependencies = [
-    "torch>=2.0",
-    "torchaudio>=2.0",
+    # Pinned for pyannote.audio: torchaudio 2.10 removed torchaudio.AudioMetaData used by pyannote.core.io.
+    "torch==2.8.0",
+    "torchaudio==2.8.0",
     "TTS>=0.22.0",
     "yt-dlp",
     "youtube-transcript-api",
@@ -26,6 +27,7 @@ dependencies = [
     "setuptools<81",
     "pyyaml>=6.0.3",
     "logfire",
+    "pyannote-audio==3.4.0",
 ]
 
 [dependency-groups]
@@ -37,7 +39,6 @@ dev = [
 alignment = [
     "logfire",
     "silero-vad",
-    "pyannote.audio",
 ]
 
 [tool.uv]

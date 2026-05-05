@@ -12,6 +12,7 @@ import type {
 import {
   downloadVideo,
   transcribeVideo,
+  diarizeVideo,
   translateVideo,
   synthesizeSpeech,
   stitchVideo,
@@ -21,6 +22,7 @@ import { computeConfigEntries, type ConfigEntry } from "@/lib/config-id";
 const STAGES: PipelineStage[] = [
   "download",
   "transcribe",
+  "diarize",
   "translate",
   "tts",
   "stitch",
@@ -168,9 +170,19 @@ export function usePipeline() {
       const t0 = performance.now();
       try {
         const result = await fn();
-        const skipped = typeof result === "object" && result !== null && "skipped" in result
+        let skipped = typeof result === "object" && result !== null && "skipped" in result
           ? (result as Record<string, unknown>).skipped === true
           : false;
+        // Diarize: API sets skipped=true when results are served from cache — still "Done".
+        // Only the synthetic empty response (diarization disabled in settings) stays skipped.
+        if (stage === "diarize") {
+          const r = result as Record<string, unknown> | null;
+          const hasOutput =
+            (Array.isArray(r?.speakers) && r.speakers.length > 0) ||
+            (Array.isArray(r?.segments) && r.segments.length > 0) ||
+            (typeof r?.num_segments === "number" && (r.num_segments as number) > 0);
+          skipped = !hasOutput && skipped;
+        }
         dispatch({
           type: "STAGE_COMPLETE",
           stage,
@@ -192,6 +204,16 @@ export function usePipeline() {
     try {
       const dl = await run("download", () => downloadVideo(video.url));
       await run("transcribe", () => transcribeVideo(dl.video_id, settings.useYoutubeCaptions));
+      if (settings.diarization.length > 0) {
+        await run("diarize", () => diarizeVideo(dl.video_id));
+      } else {
+        await run("diarize", async () => ({
+          video_id: dl.video_id,
+          speakers: [],
+          segments: [],
+          skipped: true,
+        }));
+      }
       await run("translate", () => translateVideo(dl.video_id, "es"));
 
       // Run TTS + stitch for each config entry.

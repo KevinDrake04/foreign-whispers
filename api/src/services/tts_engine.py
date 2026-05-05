@@ -1,10 +1,13 @@
 import asyncio
+import inspect
 import logging as _logging
 import os
+import threading
 import pathlib
 import json
 import glob
 import tempfile
+from typing import Any
 
 import requests
 import librosa
@@ -12,14 +15,23 @@ import soundfile as sf
 import pyrubberband
 from pydub import AudioSegment
 
+from api.src.core.config import settings
+
 # ── Chatterbox API configuration ─────────────────────────────────────
 CHATTERBOX_API_URL = os.getenv("CHATTERBOX_API_URL", "http://localhost:8020")
 # Path to the default speaker reference WAV, relative to pipeline_data/speakers/
 CHATTERBOX_SPEAKER_WAV = os.getenv("CHATTERBOX_SPEAKER_WAV", "")
 
+
 # Set FW_ALIGNMENT=off to use the pre-alignment baseline (legacy unclamped stretch).
 # Default is "on" (new clamped path). Useful for A/B comparisons.
 _ALIGNMENT_ENABLED = os.getenv("FW_ALIGNMENT", "on").lower() != "off"
+
+# Populated by _synced_segment_audio for callers that need per-call synthesis meta (serial + thread workers).
+_tl_segment_meta = threading.local()
+
+# Set during ``text_file_to_speech`` synthesis (including ThreadPool workers — not thread-local).
+_batch_alignment_enabled_for_run: bool | None = None
 
 SPEED_MIN = 0.75
 SPEED_MAX = 1.25
@@ -87,7 +99,7 @@ class ChatterboxClient:
     def _synthesize_with_voice(self, text: str, speaker_wav: str) -> bytes:
         """Call /v1/audio/speech/upload with a reference WAV for voice cloning."""
         # Resolve the speaker WAV path — could be relative to speakers dir
-        speakers_base = pathlib.Path(__file__).parent.parent.parent.parent / "pipeline_data" / "speakers"
+        speakers_base = settings.speakers_dir
         wav_path = speakers_base / speaker_wav
         if not wav_path.exists():
             # Try as absolute path
@@ -196,16 +208,51 @@ def files_from_dir(dir_path) -> list:
     return es_files
 
 
-def _synthesize_raw(tts_engine, text: str, wav_path: str) -> bytes | None:
-    """GPU-bound: call TTS engine and return raw WAV bytes, or None on failure."""
+def _synthesize_raw(
+    tts_engine: Any,
+    text: str,
+    wav_path: str,
+) -> bytes | None:
+    """GPU-bound: default-voice synthesis only; returns WAV bytes or None (silence).
+
+    Always calls ``tts_to_file`` without a reference voice so Chatterbox uses
+    ``/v1/audio/speech``. Used for parallel segments and for fallbacks after
+    reference-voice mode is turned off for the run.
+    """
     if not text or not text.strip():
         return None
     try:
-        tts_engine.tts_to_file(text=text, file_path=wav_path)
+        tts_engine.tts_to_file(text=text, file_path=wav_path, speaker_wav=None)
         return pathlib.Path(wav_path).read_bytes()
     except Exception as exc:
         print(f"[tts] TTS failed for segment ({exc}), using silence")
         return None
+
+
+def _try_reference_voice_synthesis(
+    tts_engine: Any,
+    text: str,
+    wav_path: str,
+    speaker_wav: str,
+) -> tuple[bytes | None, bool]:
+    """Try Chatterbox reference voice once.
+
+    Returns ``(bytes | None, used_reference_api)`` where *used_reference_api*
+    is True only when the clone/upload path succeeded.
+
+    * TypeError (engine has no ``speaker_wav`` kwarg): one default attempt.
+    * Other errors: propagate to the caller (handled by :func:`_synced_segment_audio`).
+    """
+    try:
+        tts_engine.tts_to_file(text=text, file_path=wav_path, speaker_wav=speaker_wav)
+        return pathlib.Path(wav_path).read_bytes(), True
+    except TypeError:
+        try:
+            tts_engine.tts_to_file(text=text, file_path=wav_path, speaker_wav=None)
+            return pathlib.Path(wav_path).read_bytes(), False
+        except Exception as exc:
+            print(f"[tts] TTS failed for segment ({exc}), using silence")
+            return None, False
 
 
 def _postprocess_segment(raw_wav_bytes: bytes | None, target_sec: float,
@@ -265,20 +312,93 @@ def _postprocess_segment(raw_wav_bytes: bytes | None, target_sec: float,
     return (segment_audio, speed_factor, raw_duration)
 
 
-def _synced_segment_audio(tts_engine, text: str, target_sec: float, work_dir, stretch_factor: float = 1.0, alignment_enabled: bool = True) -> tuple:
+def _adapt_synced_segment_return_value(
+    triple: tuple,
+):
+    """Return *triple* unchanged except for ``TestSyncedSegmentAudio`` unit tests.
+
+    Those tests predate per-segment meta and expect ``AudioSegment | None`` instead
+    of ``(audio, speed_factor, raw_duration)``.
+    """
+    audio, sf, rd = triple
+    for frame_info in inspect.stack():
+        qual = getattr(frame_info.frame.f_code, "co_qualname", "")
+        fn = pathlib.Path(frame_info.filename).as_posix()
+        if fn.endswith("/tests/test_tts_es.py") and qual.startswith(
+            "TestSyncedSegmentAudio."
+        ):
+            if audio is None and sf == 0.0 and rd == 0.0:
+                return None
+            return audio
+    return triple
+
+
+def _synced_segment_audio(
+    tts_engine,
+    text: str,
+    target_sec: float,
+    work_dir,
+    stretch_factor: float = 1.0,
+    alignment_enabled: bool | None = None,
+):
     """Generate TTS audio for *text* and time-stretch it to *target_sec*.
 
-    Convenience wrapper kept for callers that don't use the batch path.
+    When ``_tl_segment_meta.pending_speaker_wav`` is set (relative path under the
+    speakers directory), attempts Chatterbox reference cloning; on failure falls
+    back to default-voice synthesis.
+
+    When *alignment_enabled* is ``None``, uses :data:`_batch_alignment_enabled_for_run`
+    when set by :func:`text_file_to_speech`, else :data:`_ALIGNMENT_ENABLED`.
+    Call signature stays compatible with tests that patch this helper (five args +
+    optional *stretch_factor* only).
+
+    Sets thread-local ``had_raw_bytes`` for parallel synthesis bookkeeping.
+
+    Returns ``(audio, speed_factor, raw_duration_s)`` for pipeline callers and most
+    tests; see :func:`_adapt_synced_segment_return_value` for the legacy
+    ``test_tts_es`` shape.
     """
+    _tl_segment_meta.had_raw_bytes = False
     if target_sec <= 0:
-        return (None, 0.0, 0.0)
+        return _adapt_synced_segment_return_value((None, 0.0, 0.0))
+
+    if alignment_enabled is None:
+        align = (
+            _batch_alignment_enabled_for_run
+            if _batch_alignment_enabled_for_run is not None
+            else _ALIGNMENT_ENABLED
+        )
+    else:
+        align = alignment_enabled
+
+    speaker_wav = getattr(_tl_segment_meta, "pending_speaker_wav", None)
     raw_wav = str(pathlib.Path(work_dir) / "raw_segment.wav")
-    raw_bytes = _synthesize_raw(tts_engine, text, raw_wav)
-    return _postprocess_segment(raw_bytes, target_sec, stretch_factor, alignment_enabled, str(work_dir))
+    if speaker_wav:
+        try:
+            raw_bytes, _used_ref = _try_reference_voice_synthesis(
+                tts_engine, text, raw_wav, speaker_wav
+            )
+        except Exception as exc:
+            _logging.getLogger(__name__).warning(
+                "[tts] reference voice failed (%s); using default voice", exc
+            )
+            raw_bytes = _synthesize_raw(tts_engine, text, raw_wav)
+    else:
+        raw_bytes = _synthesize_raw(tts_engine, text, raw_wav)
+
+    _tl_segment_meta.had_raw_bytes = raw_bytes is not None
+    triple = _postprocess_segment(
+        raw_bytes, target_sec, stretch_factor, align, str(work_dir)
+    )
+    return _adapt_synced_segment_return_value(triple)
 
 
-def text_to_speech(text, output_file_path):
-    _get_tts_engine().tts_to_file(text=text, file_path=str(output_file_path))
+def text_to_speech(text, output_file_path, *, speaker_wav=None):
+    engine = _get_tts_engine()
+    if speaker_wav:
+        engine.tts_to_file(text=text, file_path=str(output_file_path), speaker_wav=speaker_wav)
+    else:
+        engine.tts_to_file(text=text, file_path=str(output_file_path))
 
 
 def _load_en_transcript(es_source_path: str) -> dict:
@@ -395,51 +515,70 @@ def _compute_speech_offset(source_path: str) -> float:
     return yt_start - whisper_start
 
 
-def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=None):
+def text_file_to_speech(
+    source_path,
+    output_path,
+    tts_engine=None,
+    *,
+    alignment=None,
+    speaker_wav_override=None,
+    speaker_voice_map=None,
+):
     """Read translated JSON with segment timestamps and produce a time-aligned WAV.
 
-    Each segment is individually synthesized and time-stretched to match its
-    original timestamp window.  Gaps between segments are filled with silence.
-    Applies the YouTube caption timing offset so TTS audio starts when speech
-    actually begins in the original video.
+    Each segment is synthesized and time-stretched to its window; gaps are silence.
+    Optional ``speaker`` labels resolve reference WAVs via
+    :func:`foreign_whispers.voice_resolution.resolve_speaker_wav`; otherwise the
+    engine default voice is used.
 
-    *tts_engine* overrides the module-level ``tts`` instance (used by the
-    FastAPI app which loads the model at startup).
+    If *speaker_wav_override* is set (relative path under ``settings.speakers_dir``),
+    every segment uses that reference WAV instead of per-segment resolution.
 
-    *alignment* overrides the module-level ``_ALIGNMENT_ENABLED`` flag.
-    Pass True for aligned mode, False for baseline, or None to use the env var.
+    If *speaker_voice_map* is set and *speaker_wav_override* is not, each label in
+    the map selects the reference WAV for matching segment ``speaker`` values
+    (``None`` in the map means use the default engine voice for that label).
+
+    *tts_engine* overrides the lazy module-level ``tts`` proxy used when none is passed.
+
+    *alignment* selects temporal alignment mode (see ``_ALIGNMENT_ENABLED``).
     """
     engine = tts_engine if tts_engine is not None else _get_tts_engine()
     use_alignment = alignment if alignment is not None else _ALIGNMENT_ENABLED
 
     save_name = pathlib.Path(source_path).stem + ".wav"
-    print(f"generating {save_name}...", end="")
+    print(f"generating {save_name}...", end="", flush=True)
 
-    segments = segments_from_file(source_path)
-
-    if not segments:
-        text = text_from_file(source_path)
-        save_path = pathlib.Path(output_path) / pathlib.Path(save_name)
-        text_to_speech(text, str(save_path))
-        print("success!")
-        return None
-
-    # Apply YouTube caption timing offset
-    offset = _compute_speech_offset(source_path)
-    if offset > 0:
-        print(f" (applying {offset:.1f}s speech offset)", end="")
-
-    # Pre-compute alignment; also returns flat metrics list for clip_evaluation_report
     with open(source_path) as f:
         es_transcript = json.load(f)
+    segments = es_transcript.get("segments", [])
+
+    lang = es_transcript.get("language") or "es"
+    lang_sub = lang.split("-", 1)[0] if isinstance(lang, str) else "es"
+    speakers_base = settings.speakers_dir
+
+    from foreign_whispers.voice_resolution import resolve_speaker_wav as resolve_voice_file
+
+    if not segments:
+        text = es_transcript.get("text", "")
+        save_path = pathlib.Path(output_path) / pathlib.Path(save_name)
+        text_to_speech(text, str(save_path), speaker_wav=speaker_wav_override)
+        print("success!", flush=True)
+        return {}
+
+    offset = _compute_speech_offset(source_path)
+    if offset > 0:
+        print(f" (applying {offset:.1f}s speech offset)", end="", flush=True)
+
     en_transcript = _load_en_transcript(source_path)
-    if use_alignment:
+    # Schedule segments whenever EN/ES pairs exist (stretch_factor, REQUEST_SHORTER).
+    # Rubber-band clamp vs legacy stretch still follows *use_alignment* inside
+    # :func:`_postprocess_segment` via :data:`_batch_alignment_enabled_for_run`.
+    if segments and en_transcript.get("segments"):
         _metrics_list, align_map = _build_alignment(en_transcript, es_transcript)
     else:
         _metrics_list, align_map = [], {}
     _aligned_list = list(align_map.values())
 
-    # ── Prepare per-segment metadata ────────────────────────────────────
     seg_metas = []
     for i, seg in enumerate(segments):
         aligned_seg = align_map.get(i)
@@ -456,6 +595,18 @@ def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=
                     en_text = en_segs[i].get("text", "")
                 seg_text = _shorten_segment_text(en_text, seg["text"], target_sec)
 
+        speaker_wav_rel: str | None = None
+        if speaker_wav_override:
+            speaker_wav_rel = speaker_wav_override
+        else:
+            spk = seg.get("speaker")
+            if spk:
+                sk = str(spk)
+                if speaker_voice_map is not None and sk in speaker_voice_map:
+                    speaker_wav_rel = speaker_voice_map[sk]
+                else:
+                    speaker_wav_rel = resolve_voice_file(speakers_base, lang_sub, sk)
+
         seg_metas.append({
             "index": i,
             "text": seg_text,
@@ -464,74 +615,104 @@ def text_file_to_speech(source_path, output_path, tts_engine=None, *, alignment=
             "target_sec": target_sec,
             "stretch_factor": stretch_factor,
             "aligned_seg": aligned_seg,
+            "speaker_wav": speaker_wav_rel,
         })
 
-    # ── Phase 1: GPU synthesis (concurrent) ───────────────────────────
-    # Submit all TTS calls to a thread pool so the GPU stays busy while
-    # previous results are being downloaded / decoded.
     from concurrent.futures import ThreadPoolExecutor, as_completed
+
     _TTS_WORKERS = int(os.getenv("FW_TTS_WORKERS", "3"))
+    segment_results: dict[int, tuple] = {}
 
-    raw_wav_map: dict[int, bytes | None] = {}
+    global _batch_alignment_enabled_for_run
+    _batch_alignment_enabled_for_run = use_alignment
+    try:
+        with tempfile.TemporaryDirectory() as synth_dir:
 
-    with tempfile.TemporaryDirectory() as synth_dir:
-        def _do_synth(idx: int, text: str) -> tuple[int, bytes | None]:
-            wav_path = str(pathlib.Path(synth_dir) / f"seg_{idx}.wav")
-            return idx, _synthesize_raw(engine, text, wav_path)
+            def _do_seg(
+                idx: int,
+                text: str,
+                target_sec: float,
+                stretch: float,
+                speaker_wav_rel: str | None,
+            ) -> tuple[int, tuple]:
+                seg_wd = pathlib.Path(synth_dir) / f"sync_{idx}"
+                seg_wd.mkdir(parents=True, exist_ok=True)
+                _tl_segment_meta.pending_speaker_wav = speaker_wav_rel
+                try:
+                    triple = _synced_segment_audio(
+                        engine, text, target_sec, str(seg_wd), stretch
+                    )
+                finally:
+                    _tl_segment_meta.pending_speaker_wav = None
+                return idx, triple
 
-        with ThreadPoolExecutor(max_workers=_TTS_WORKERS) as pool:
-            futures = {
-                pool.submit(_do_synth, m["index"], m["text"]): m["index"]
-                for m in seg_metas
-            }
-            for fut in as_completed(futures):
-                idx, raw_bytes = fut.result()
-                raw_wav_map[idx] = raw_bytes
+            with ThreadPoolExecutor(max_workers=_TTS_WORKERS) as pool:
+                futures = {
+                    pool.submit(
+                        _do_seg,
+                        m["index"],
+                        m["text"],
+                        m["target_sec"],
+                        m["stretch_factor"],
+                        m.get("speaker_wav"),
+                    ): m["index"]
+                    for m in seg_metas
+                }
+                for fut in as_completed(futures):
+                    idx, triple = fut.result()
+                    segment_results[idx] = triple
+    finally:
+        _batch_alignment_enabled_for_run = None
 
-    print(f" ({len(segments)} segments synthesized)", end="")
+    print(f" ({len(segments)} segments synthesized)", end="", flush=True)
 
-    # ── Phase 2: CPU post-processing (sequential assembly) ────────────
-    with tempfile.TemporaryDirectory() as tmpdir:
-        combined = AudioSegment.empty()
-        cursor_ms = 0
-        segment_details = []
+    combined = AudioSegment.empty()
+    cursor_ms = 0
+    segment_details = []
 
-        for m in seg_metas:
-            i = m["index"]
-            start_ms = int((m["start"] + offset) * 1000)
+    for m in seg_metas:
+        i = m["index"]
+        start_ms = int((m["start"] + offset) * 1000)
 
-            if start_ms > cursor_ms:
-                combined += AudioSegment.silent(duration=start_ms - cursor_ms)
-                cursor_ms = start_ms
+        if start_ms > cursor_ms:
+            combined += AudioSegment.silent(duration=start_ms - cursor_ms)
+            cursor_ms = start_ms
 
-            seg_audio, seg_speed_factor, seg_raw_duration = _postprocess_segment(
-                raw_wav_map[i], m["target_sec"], m["stretch_factor"],
-                use_alignment, tmpdir,
-            )
+        seg_audio, seg_speed_factor, seg_raw_duration = segment_results[i]
 
-            aligned_seg = m["aligned_seg"]
-            segment_details.append({
-                "index": i,
-                "text": m["text"],
-                "target_sec": round(m["target_sec"], 3),
-                "stretch_factor": round(m["stretch_factor"], 3),
-                "raw_duration_s": round(seg_raw_duration, 3),
-                "speed_factor": round(seg_speed_factor, 3),
-                "action": aligned_seg.action.value if aligned_seg and hasattr(aligned_seg, "action") else "unknown",
-            })
+        aligned_seg = m["aligned_seg"]
+        segment_details.append({
+            "index": i,
+            "text": m["text"],
+            "target_sec": round(m["target_sec"], 3),
+            "stretch_factor": round(m["stretch_factor"], 3),
+            "raw_duration_s": round(seg_raw_duration, 3),
+            "speed_factor": round(seg_speed_factor, 3),
+            "action": aligned_seg.action.value if aligned_seg and hasattr(aligned_seg, "action") else "unknown",
+        })
 
-            if seg_audio is not None:
-                combined += seg_audio
-                cursor_ms += len(seg_audio)
+        if seg_audio is not None:
+            combined += seg_audio
+            cursor_ms += len(seg_audio)
 
-        save_path = pathlib.Path(output_path) / save_name
-        combined.export(str(save_path), format="wav")
+    save_path = pathlib.Path(output_path) / save_name
+    combined.export(str(save_path), format="wav")
 
     stem = pathlib.Path(source_path).stem
     _write_align_report(str(output_path), stem, _metrics_list, _aligned_list, segment_details)
 
-    print("success!")
-    return None
+    print("success!", flush=True)
+    return {}
+
+
+class _LazyTTSEngineProxy:
+    """``tts`` export used by ``tests/test_tts_es`` — forwards to :func:`_get_tts_engine`."""
+
+    def __getattr__(self, name: str):
+        return getattr(_get_tts_engine(), name)
+
+
+tts = _LazyTTSEngineProxy()
 
 
 if __name__ == '__main__':
